@@ -11,6 +11,7 @@ const { getUserFromToken, getBearerToken } = require('../lib/auth');
 const db = require('../lib/db');
 const { applyTierPricingToAll, DEFAULT_TIER } = require('../lib/pricing');
 const { maybeAutoSync } = require('../lib/erpCatalogAuto');
+const { productsSql, pagesSql, productImageUrl, pageImageUrl, serveImage } = require('../lib/productImages');   // v9.0
 
 // v8.12 — ERP → 주문 사이트 자동 연동(lib/erpCatalogAuto.js: 신상품 추가 + 가격 반영). 실제 ERP 조회는 10분에 한 번(DB 상태 줄로 판단)이고,
 // 그 판단 쿼리도 서버 한 대당 1분에 한 번만 한다. 일괄 맞추기 전(상태 표 없음)이나 꺼져 있으면 아무것도 하지 않는다.
@@ -52,6 +53,10 @@ module.exports = async (req, res) => {
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   try {
+    // v9.0 — 사진 한 장만 (로그인·방문 기록·ERP 연동 확인 없이 바로)
+    if (req.method === 'GET' && (req.query.image !== undefined || req.query.pageImage !== undefined)) return await serveImage(db, req, res);
+    const imageUrls = req.query.images === 'url';
+
     const token = getBearerToken(req);
     const user = await getUserFromToken(token);
     // 직원 초기 비밀번호 상태(must_change_password)에서는 비밀번호를 바꾸기 전까지 가격을 숨깁니다.
@@ -69,13 +74,14 @@ module.exports = async (req, res) => {
     await autoSyncTick();
 
     const [{ rows: productRows }, { rows: imgRows }] = await Promise.all([
-      db.query('SELECT * FROM products ORDER BY cat, sort_order, name_ko'),
-      db.query('SELECT page_number, img FROM togo_page_images'),
+      db.query(imageUrls ? productsSql() : 'SELECT * FROM products ORDER BY cat, sort_order, name_ko'),
+      db.query(imageUrls ? pagesSql() : 'SELECT page_number, img FROM togo_page_images'),
     ]);
 
+    if (imageUrls) productRows.forEach((r) => { r.img = productImageUrl(r); });
     const products = productRows.map(rowToProduct);
     const togoPageImages = {};
-    imgRows.forEach(r => { togoPageImages[r.page_number] = r.img; });
+    imgRows.forEach(r => { togoPageImages[r.page_number] = imageUrls ? pageImageUrl(r) : r.img; });
 
     // 승인된 고객에게만 가격을 보여주되, 그 고객의 등급(tier)에 맞춰
     // 박스단가를 조정합니다 (Tier1=기존가, Tier2=+10%, Tier3=+15%).

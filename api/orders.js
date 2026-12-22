@@ -14,28 +14,13 @@ const { creditStatus, round2 } = require('../lib/staffCredit');
 const { pushNewOrder } = require('../lib/erpOrders');
 const { resolveAdmin } = require('../lib/adminAuth');
 const { cancelOrder } = require('../lib/orderCancel');
+const { nextInvoiceNumber, isInvoiceNumber } = require('../lib/invoiceNumber');   // v9.0 LA 날짜 기준
+const { pickVariant, buildServerOrderText, parsePhoto, ensurePhotoTable, photoUrl, servePhoto } = require('../lib/orderExtras');   // v9.0 옵션·메모·체크 사진
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-}
-
-async function nextInvoiceNumber() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const yy = String(year).slice(-2);
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-
-  const { rows } = await db.query(
-    `INSERT INTO invoice_counters (year, counter) VALUES ($1, 100)
-     ON CONFLICT (year) DO UPDATE SET counter = invoice_counters.counter + 1
-     RETURNING counter`,
-    [year]
-  );
-  const seq = String(rows[0].counter).padStart(4, '0');
-  return `${yy}-${mm}${dd}${seq}`;
 }
 
 const MAX_QTY = 100000; // sanity ceiling — not a business rule, just guards against typos/abuse
@@ -63,6 +48,7 @@ async function repriceItems(rawItems, tier, allowUnitForCarton = false) {
   const unknownSkus = [];
   const invalidQty = [];
   const invalidMode = [];
+  const invalidVariant = [];
   const items = [];
   let total = 0;
 
@@ -77,6 +63,11 @@ async function repriceItems(rawItems, tier, allowUnitForCarton = false) {
     // 박스 가격이 있는 상품은 박스 단위로만 (직원 계정만 낱개 허용) — 화면 규칙을 서버에서도 동일하게 적용
     if (mode === 'unit' && row.ctn_price !== null && !row.tbd && !allowUnitForCarton) { invalidMode.push(sku); continue; }
 
+    // v9.0 — 뚜껑·색상 옵션. 고른 값은 이 상품에 실제로 있는 옵션이어야 한다
+    const picked = pickVariant(row, raw.variant);
+    if (picked.invalid) { invalidVariant.push(sku); continue; }
+    const extra = picked.variant ? { variant: picked.variant } : {};
+
     const baseProduct = {
       price: row.price !== null ? Number(row.price) : null,
       ctnPrice: row.ctn_price !== null ? Number(row.ctn_price) : null,
@@ -87,7 +78,7 @@ async function repriceItems(rawItems, tier, allowUnitForCarton = false) {
     if (row.tbd) {
       items.push({
         sku, nameKo: row.name_ko, nameEn: row.name_en, qty, mode,
-        unitPrice: null, lineTotal: null, tbd: true,
+        unitPrice: null, lineTotal: null, tbd: true, ...extra,
       });
       continue;
     }
@@ -100,7 +91,7 @@ async function repriceItems(rawItems, tier, allowUnitForCarton = false) {
     total += lineTotal;
     items.push({
       sku, nameKo: row.name_ko, nameEn: row.name_en, qty, mode,
-      unitPrice, lineTotal, tbd: false,
+      unitPrice, lineTotal, tbd: false, ...extra,
     });
   }
 
@@ -110,6 +101,9 @@ async function repriceItems(rawItems, tier, allowUnitForCarton = false) {
   if (invalidMode.length) {
     return { error: 'BOX_ONLY', message: `Box(case) orders only for: ${invalidMode.join(', ')}. 박스(케이스) 단위로만 주문할 수 있는 상품입니다.`, detail: invalidMode };
   }
+  if (invalidVariant.length) {
+    return { error: 'INVALID_OPTION', message: `Please choose the option again for: ${invalidVariant.join(', ')}. 옵션(뚜껑·색상)이 바뀌었습니다. 상품에서 다시 골라주세요.`, detail: invalidVariant };
+  }
   if (invalidQty.length) {
     return { error: 'INVALID_QTY', message: `Invalid quantity for: ${invalidQty.join(', ')}. 수량이 올바르지 않습니다.`, detail: invalidQty };
   }
@@ -117,9 +111,42 @@ async function repriceItems(rawItems, tier, allowUnitForCarton = false) {
   return { items, total: Math.round(total * 100) / 100 };
 }
 
+const ORDER_COLS = 'id, invoice_number, items, total, created_at, staff_credit_applied, amount_due';
+
+// 같은 상품·수량·단위·옵션인지 (순서 무관)
+const itemsKey = (items) => {
+  const a = Array.isArray(items) ? items : (() => { try { return JSON.parse(items || '[]'); } catch { return []; } })();
+  return a.map((i) => [i.sku, Number(i.qty), i.mode, i.variant || ''].join('|')).sort().join('\n');
+};
+
+// v9.0 — 화면이 미리 받은 인보이스 번호 확인. 이 거래 안에서 번호를 잠근 뒤 본다.
+//  · 같은 사람이 같은 번호·같은 내용으로 하루 안에 이미 접수했으면(인터넷이 끊겨 다시 누른 경우) 그 주문을 돌려준다 → 두 번 접수되지 않음.
+//  · 형식이 다르거나 이미 다른 주문이 쓰는 번호면 새 번호를 준다.
+async function claimInvoiceNumber(client, wanted, userId, items) {
+  if (!isInvoiceNumber(wanted)) return { invoiceNumber: await nextInvoiceNumber() };
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, ['site-order-invoice|' + wanted]);
+  const { rows } = await client.query(
+    `SELECT ${ORDER_COLS}, user_id, created_at > now() - interval '1 day' AS recent,
+            COALESCE(to_jsonb(orders.*) ->> 'status', 'active') AS status
+       FROM orders WHERE invoice_number = $1 ORDER BY created_at DESC`, [wanted]);
+  if (!rows.length) return { invoiceNumber: wanted };
+  const same = rows.find((r) => r.user_id === userId && r.recent && r.status !== 'cancelled' && itemsKey(r.items) === itemsKey(items));
+  if (same) {
+    const { user_id, recent, status, ...order } = same;
+    return { existing: order };
+  }
+  return { invoiceNumber: await nextInvoiceNumber() };
+}
+
 module.exports = async (req, res) => {
   setCors(res);
   if (req.method === 'OPTIONS') return res.status(200).end();
+
+  // v9.0 — 주문 이메일·ERP에 적힌 체크 사진 주소 (서명이 맞아야 열림)
+  if (req.method === 'GET' && req.query.action === 'checkPhoto') {
+    try { return await servePhoto(db, req, res); }
+    catch (err) { console.error('[check-photo]', err.message); return res.status(500).send('사진을 불러오지 못했습니다. Error.'); }
+  }
 
   // v8.10 — 주문 취소: ERP "신규주문알림"에서 취소하면 ERP 서버가 서버 간 비밀키로 부른다(또는 Site Order 관리자).
   // 고객은 이 경로로 취소할 수 없다.
@@ -188,45 +215,76 @@ module.exports = async (req, res) => {
     const {
       customerName, address, repName,
       deliveryMethod, paymentMethod, items: rawItems, invoiceNumber,
+      notes, contactPhone, contactEmail, checkPhoto,   // v9.0
     } = req.body;
 
     const priced = await repriceItems(rawItems, user.tier || DEFAULT_TIER, !!user.is_staff);
     if (priced.error) return res.status(400).json(priced);
 
-    const finalInvoiceNumber = invoiceNumber || (await nextInvoiceNumber());
+    const photo = checkPhoto ? parsePhoto(checkPhoto) : null;
+    if (photo) await ensurePhotoTable(db).catch((e) => console.error('[check-photo] table:', e.message));
 
     // 직원 월 크레딧 — 같은 직원의 주문을 한 줄로 세워(사용자 행 잠금) 동시에 두 번 눌러도
     // 이번 달 크레딧을 넘게 쓰지 못하게 합니다. 고객 주문은 크레딧 0, 결제할 금액 = 합계.
     const client = await db.pool.connect();
-    let rows, staffCredit = null;
+    let rows, staffCredit = null, duplicate = false, photoSaved = false;
     try {
       await client.query('BEGIN');
-      let creditApplied = 0;
-      if (user.is_staff) {
-        await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [user.id]);
-        const before = await creditStatus(client, user.id);
-        creditApplied = round2(Math.min(Number(priced.total) || 0, before.remaining));
+      const claim = await claimInvoiceNumber(client, invoiceNumber, user.id, priced.items);
+      if (claim.existing) {
+        rows = [claim.existing];
+        duplicate = true;
+      } else {
+        let creditApplied = 0;
+        if (user.is_staff) {
+          await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [user.id]);
+          const before = await creditStatus(client, user.id);
+          creditApplied = round2(Math.min(Number(priced.total) || 0, before.remaining));
+        }
+        const amountDue = round2(Math.max(0, (Number(priced.total) || 0) - creditApplied));
+        ({ rows } = await client.query(
+          `INSERT INTO orders (user_id, phone, customer_name, address, rep_name, delivery_method, payment_method, items, total, order_text, invoice_number, staff_credit_applied, amount_due)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${ORDER_COLS}`,
+          [
+            user.id,
+            user.phone,
+            customerName || null,
+            address || null,
+            repName || null,
+            deliveryMethod || null,
+            paymentMethod || null,
+            JSON.stringify(priced.items),
+            priced.total,
+            null,
+            claim.invoiceNumber,
+            creditApplied,
+            amountDue,
+          ]
+        ));
       }
-      const amountDue = round2(Math.max(0, (Number(priced.total) || 0) - creditApplied));
-      ({ rows } = await client.query(
-        `INSERT INTO orders (user_id, phone, customer_name, address, rep_name, delivery_method, payment_method, items, total, order_text, invoice_number, staff_credit_applied, amount_due)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id, invoice_number, items, total, created_at, staff_credit_applied, amount_due`,
-        [
-          user.id,
-          user.phone,
-          customerName || null,
-          address || null,
-          repName || null,
-          deliveryMethod || null,
-          paymentMethod || null,
-          JSON.stringify(priced.items),
-          priced.total,
-          null,
-          finalInvoiceNumber,
-          creditApplied,
-          amountDue,
-        ]
-      ));
+      // 체크 사진 — 저장에 실패해도 주문은 그대로 접수한다 (화면이 "사진 전송 실패"로 안내)
+      if (photo) {
+        await client.query('SAVEPOINT check_photo');
+        try {
+          await client.query(
+            `INSERT INTO order_check_photos (order_id, mime, data) VALUES ($1,$2,$3)
+             ON CONFLICT (order_id) DO UPDATE SET mime = EXCLUDED.mime, data = EXCLUDED.data`,
+            [rows[0].id, photo.mime, photo.data]);
+          await client.query('RELEASE SAVEPOINT check_photo');
+          photoSaved = true;
+        } catch (e) {
+          await client.query('ROLLBACK TO SAVEPOINT check_photo');
+          console.error('[check-photo] not saved:', e.message);
+        }
+      }
+      const checkPhotoUrl = photoSaved ? photoUrl(rows[0].id) : null;
+      if (photoSaved && !checkPhotoUrl) photoSaved = false;   // 주소를 만들 수 없으면(비밀키 없음) 전달된 것이 아니다
+      rows[0].check_photo_url = checkPhotoUrl;
+      // 메모·연락처·사진 주소를 적은 주문서 본문 — ERP로 이 글이 간다. 화면이 전체 영수증을 보내면(PATCH) 그것으로 바뀐다.
+      if (!duplicate) {
+        await client.query('UPDATE orders SET order_text = $1 WHERE id = $2',
+          [buildServerOrderText({ invoiceNumber: rows[0].invoice_number, contactPhone, contactEmail, checkPhotoUrl, notes }), rows[0].id]);
+      }
       if (user.is_staff) staffCredit = await creditStatus(client, user.id);
       await client.query('COMMIT');
     } catch (e) {
@@ -239,7 +297,10 @@ module.exports = async (req, res) => {
     // 2026-10-13 — 저장된 주문을 바로 ERP "신규주문알림"으로 보냄 (서버 간). 실패해도 고객 주문은 성공 —
     // ERP의 "Site Order 주문 점검·재전송"으로 다시 보낼 수 있다 (같은 주문은 ERP가 중복 저장하지 않음).
     const erp = await pushNewOrder(db.query, rows[0].id);
-    return res.status(201).json({ order: rows[0], staffCredit, erpSent: !!erp.ok });
+    return res.status(duplicate ? 200 : 201).json({
+      order: rows[0], staffCredit, erpSent: !!erp.ok, duplicate,
+      checkPhotoSaved: checkPhoto ? photoSaved : null,
+    });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ error: 'SERVER_ERROR' });

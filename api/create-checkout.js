@@ -85,7 +85,7 @@ function buildItemizedLines(order, requiresShipping) {
     const lineTotal = round2(it.lineTotal);
     const unit = round2(it.unitPrice);
     if (!Number.isInteger(qty) || qty <= 0 || !(lineTotal >= 0)) return null;
-    const name = [it.nameKo, it.nameEn].filter(Boolean).join(' / ') || it.sku || 'Item';
+    const name = ([it.nameKo, it.nameEn].filter(Boolean).join(' / ') || it.sku || 'Item') + (it.variant ? ` [${it.variant}]` : '');
     const unitLabel = it.mode === 'carton' ? 'Box 박스' : 'Unit 개';
     // 단가 × 수량이 줄 합계와 정확히 같을 때만 수량을 그대로 쓰고, 아니면 줄 합계를 1개로 넣는다 (금액 오차 방지)
     const clean = Math.abs(round2(unit * qty) - lineTotal) < 0.005;
@@ -193,7 +193,7 @@ module.exports = async (req, res) => {
     const itemized = buildItemizedLines(order, !paymentOnly);
     if (itemized && round2(round2(order.total) - credit) === round2(numericAmount)) {
       const tbdNote = itemized.tbd.length
-        ? '\nPrice-inquiry items (not charged) 가격문의 상품(결제 제외): ' + itemized.tbd.map((t) => `${t.nameKo || t.nameEn || t.sku} × ${t.qty}`).join(', ')
+        ? '\nPrice-inquiry items (not charged) 가격문의 상품(결제 제외): ' + itemized.tbd.map((t) => `${t.nameKo || t.nameEn || t.sku}${t.variant ? ` [${t.variant}]` : ''} × ${t.qty}`).join(', ')
         : '';
       attempts.push({ mode: 'itemized', input: { ...base, note: note + tbdNote, lineItems: itemized.lines,
         appliedDiscount: credit > 0 ? { value: credit, valueType: 'FIXED_AMOUNT', title: 'Staff credit', description: '직원 크레딧' } : undefined } });
