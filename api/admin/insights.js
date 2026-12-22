@@ -9,6 +9,7 @@ const db = require('../../lib/db');
 const { NOT_CANCELLED } = require('../../lib/orderCancel');   // v8.10 취소된 주문은 매출·인센티브에서 뺀다
 const { resolveAdmin } = require('../../lib/adminAuth');
 const { applyTierPricing } = require('../../lib/pricing');
+const { TZ } = require('../../lib/staffCredit');   // v9.1 월별 매출·영업사원 인센티브를 LA 시간의 달로 묶는다 (대표님 승인 2026-12-22)
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');
@@ -171,7 +172,7 @@ module.exports = async (req, res) => {
 
   // 월별 매출 추이 (최근 12개월)
   const { rows: monthlyRevenueRaw } = await db.query(`
-    SELECT to_char(date_trunc('month', created_at), 'YYYY-MM') AS month,
+    SELECT to_char(created_at AT TIME ZONE '${TZ}', 'YYYY-MM') AS month,
            count(*) AS order_count,
            COALESCE(sum(total), 0) AS total_sales
     FROM orders
@@ -188,7 +189,7 @@ module.exports = async (req, res) => {
   // 영업사원(rep_name)별 · 월별 매출 집계 + 5% 인센티브 계산
   const { rows: byRepMonth } = await db.query(`
     SELECT rep_name,
-           to_char(date_trunc('month', created_at), 'YYYY-MM') AS month,
+           to_char(created_at AT TIME ZONE '${TZ}', 'YYYY-MM') AS month,
            count(*) AS order_count,
            COALESCE(sum(total), 0) AS total_sales
     FROM orders
